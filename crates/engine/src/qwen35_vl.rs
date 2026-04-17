@@ -6,6 +6,24 @@ use crate::llama::{f16_to_f32, f32_to_f16};
 use hip_bridge::HipResult;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+// ─── Debug: divergence harness dump (HIPFIRE_VISION_DUMP=<dir>) ──────────────
+
+fn vision_dump_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HIPFIRE_VISION_DUMP").map(std::path::PathBuf::from)
+}
+
+fn vision_dump(dir: &std::path::Path, name: &str, data: &[f32], shape: &[usize]) {
+    let _ = std::fs::create_dir_all(dir);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
+    };
+    let _ = std::fs::write(dir.join(format!("{name}.bin")), bytes);
+    let _ = std::fs::write(
+        dir.join(format!("{name}.json")),
+        format!(r#"{{"shape":{:?},"dtype":"f32"}}"#, shape),
+    );
+}
+
 // ─── Config ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -221,6 +239,8 @@ pub fn vision_forward(
 
     eprintln!("  vision forward (GPU): {} patches, {}x{} grid", n, grid_h, grid_w);
 
+    let dump_dir = vision_dump_dir();
+
     // Upload patches [n, patch_dim]
     let x_patches = gpu.upload_f32(patches, &[n * patch_dim])?;
 
@@ -228,8 +248,16 @@ pub fn vision_forward(
     let mut x = linear_f16(gpu, &weights.patch_embed_w, &x_patches, &weights.patch_embed_b, h, patch_dim, n)?;
     gpu.free_tensor(x_patches)?;
 
+    if let Some(dir) = &dump_dir {
+        vision_dump(dir, "00_patch_embed", &gpu.download_f32(&x)?, &[n, h]);
+    }
+
     // Add position embeddings (first n*h elements of pos_embed)
     gpu.add_inplace_f32(&x, &weights.pos_embed)?;
+
+    if let Some(dir) = &dump_dir {
+        vision_dump(dir, "01_pos_embed", &gpu.download_f32(&x)?, &[n, h]);
+    }
 
     // Scratch buffers reused across layers
     let qkv_dim = 3 * h;
@@ -273,6 +301,11 @@ pub fn vision_forward(
         // Residual: x += fc2
         gpu.add_inplace_f32(&x, &fc2)?;
         gpu.free_tensor(fc2)?;
+
+        if let Some(dir) = &dump_dir {
+            vision_dump(dir, &format!("{:02}_block_{:02}", 2 + li, li),
+                        &gpu.download_f32(&x)?, &[n, h]);
+        }
     }
 
     // Single sync at end of all layers (avoids per-layer sync overhead)
@@ -290,6 +323,10 @@ pub fn vision_forward(
     let normed = gpu.alloc_tensor(&[n * h], DType::F32)?;
     gpu.layernorm_batched(&x, &weights.merger_norm_w, &weights.merger_norm_b, &normed, n, h, config.norm_eps)?;
     gpu.free_tensor(x)?;
+
+    if let Some(dir) = &dump_dir {
+        vision_dump(dir, "29_merger_norm", &gpu.download_f32(&normed)?, &[n, h]);
+    }
 
     // Download for 2x2 rearrange (only ~3.6MB, one-time cost)
     let normed_data = gpu.download_f32(&normed)?;
@@ -316,11 +353,21 @@ pub fn vision_forward(
     gpu.free_tensor(merged_gpu)?;
     gpu.gelu_tanh_f32(&m1, &m1, n_merged * merge_dim)?;
 
+    if let Some(dir) = &dump_dir {
+        vision_dump(dir, "30_merger_fc1_gelu",
+                    &gpu.download_f32(&m1)?, &[n_merged, merge_dim]);
+    }
+
     let m2 = linear_f16(gpu, &weights.merger_fc2_w, &m1, &weights.merger_fc2_b, config.out_hidden_size, merge_dim, n_merged)?;
     gpu.free_tensor(m1)?;
 
     let result = gpu.download_f32(&m2)?;
     gpu.free_tensor(m2)?;
+
+    if let Some(dir) = &dump_dir {
+        vision_dump(dir, "31_final_output", &result,
+                    &[n_merged, config.out_hidden_size]);
+    }
 
     eprintln!("  vision done: {} tokens × {} dims ({:.2}s)",
         n_merged, config.out_hidden_size, t0.elapsed().as_secs_f32());
